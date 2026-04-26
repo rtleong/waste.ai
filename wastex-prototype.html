@@ -1,0 +1,903 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Waste.ai — AI Negotiator for Industrial Waste</title>
+<script src="https://cdn.tailwindcss.com"></script>
+<script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<script src="https://unpkg.com/lucide@latest"></script>
+<style>
+  :root { color-scheme: light; }
+  html, body, #root { height: 100%; }
+  body { font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif; background: #f6f7f5; }
+  .grid-bg {
+    background-image:
+      radial-gradient(circle at 1px 1px, rgba(15,23,42,0.06) 1px, transparent 0);
+    background-size: 22px 22px;
+  }
+  .typing::after { content: "▌"; animation: blink 1s steps(1) infinite; margin-left: 2px; opacity: .6; }
+  @keyframes blink { 50% { opacity: 0; } }
+  .scroll-thin::-webkit-scrollbar { width: 8px; height: 8px; }
+  .scroll-thin::-webkit-scrollbar-thumb { background: #cbd5e1; border-radius: 8px; }
+  .fade-in { animation: fade .35s ease-out; }
+  @keyframes fade { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+  .pulse-dot { animation: pulse 1.6s ease-in-out infinite; }
+  @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: .35; } }
+  .bar { transition: width .8s cubic-bezier(.2,.8,.2,1); }
+</style>
+</head>
+<body>
+<div id="root"></div>
+
+<script type="text/babel" data-presets="react">
+const { useState, useEffect, useMemo, useRef } = React;
+
+// ---------- Mock data ----------
+const WASTE_CATEGORIES = [
+  { key: "heavy",    label: "Heavy industry",     hint: "slag, fly ash, scrap, mill scale" },
+  { key: "chemical", label: "Chemical / solvents", hint: "spent solvents, acids, glycols" },
+  { key: "plastics", label: "Plastics / polymers", hint: "regrind, off-spec resin, purge" },
+  { key: "agri",     label: "Food & agricultural", hint: "spent grain, whey, pomace, husks" },
+];
+
+// CO2e avoided per ton of reuse vs. baseline disposal (rough industry rules of thumb)
+const EMISSIONS_FACTOR = {
+  "Steel slag":          { factor: 0.83, baseline: "landfill + clinker production" },
+  "Fly ash":             { factor: 0.92, baseline: "ash pond + portland cement" },
+  "Mill scale":          { factor: 0.65, baseline: "landfill + iron ore mining" },
+  "Spent solvents":      { factor: 2.40, baseline: "incineration + virgin solvent" },
+  "Spent sulfuric acid": { factor: 1.10, baseline: "neutralization + virgin acid" },
+  "PP regrind":          { factor: 1.85, baseline: "landfill + virgin polypropylene" },
+  "HDPE flake":          { factor: 1.65, baseline: "landfill + virgin HDPE" },
+  "Brewery spent grain": { factor: 0.48, baseline: "landfill methane + soy feed" },
+  "Whey permeate":       { factor: 0.55, baseline: "wastewater + virgin lactose" },
+};
+
+const SAMPLE_STREAMS = [
+  {
+    id: "S-1041", company: "Tata Steel — Jamshedpur", category: "heavy",
+    waste: "Steel slag", grade: "GGBS-grade, basicity 1.05",
+    tons: 4200, frequency: "monthly", location: "Jamshedpur, IN",
+    contaminants: "Fe < 0.4%, free lime < 1.2%",
+    disposal: 18,
+  },
+  {
+    id: "S-1042", company: "NTPC — Vindhyachal", category: "heavy",
+    waste: "Fly ash", grade: "Class F, LOI < 3%",
+    tons: 9500, frequency: "monthly", location: "Singrauli, IN",
+    contaminants: "moisture < 1%, sulfate < 0.5%",
+    disposal: 7,
+  },
+  {
+    id: "S-1043", company: "BASF — Ludwigshafen", category: "chemical",
+    waste: "Spent solvents", grade: "Toluene/xylene mix, 92% pure",
+    tons: 240, frequency: "weekly", location: "Ludwigshafen, DE",
+    contaminants: "water 0.4%, peroxides nil",
+    disposal: 410,
+  },
+  {
+    id: "S-1044", company: "Reliance Polymers — Dahej", category: "plastics",
+    waste: "PP regrind", grade: "MFR 12, natural color",
+    tons: 180, frequency: "weekly", location: "Dahej, IN",
+    contaminants: "ash < 0.3%, no PVC",
+    disposal: 95,
+  },
+  {
+    id: "S-1045", company: "Heineken — Den Bosch", category: "agri",
+    waste: "Brewery spent grain", grade: "wet, 22% DM",
+    tons: 620, frequency: "weekly", location: "Den Bosch, NL",
+    contaminants: "shelf life 48h",
+    disposal: 32,
+  },
+];
+
+const BUYER_POOL = {
+  "Steel slag": [
+    { name: "UltraTech Cement — Hirmi", use: "GGBS clinker substitute", offer: 14, distKm: 612, fit: 0.94, capacity: 6000, rating: 4.8 },
+    { name: "Dalmia Bharat — Belgaum",  use: "PSC blending",            offer: 11, distKm: 1840, fit: 0.81, capacity: 4500, rating: 4.5 },
+    { name: "Larsen & Toubro Roads",    use: "road sub-base aggregate", offer: 6,  distKm: 220,  fit: 0.71, capacity: 3000, rating: 4.2 },
+  ],
+  "Fly ash": [
+    { name: "ACC Cement — Jamul",        use: "PPC blending",          offer: 9,  distKm: 480,  fit: 0.97, capacity: 12000, rating: 4.9 },
+    { name: "JK Lakshmi — Durg",         use: "PPC blending",          offer: 8,  distKm: 510,  fit: 0.93, capacity: 8000,  rating: 4.7 },
+    { name: "Brick co-op — Sonbhadra",   use: "fly-ash bricks",        offer: 4,  distKm: 60,   fit: 0.66, capacity: 2500,  rating: 4.0 },
+  ],
+  "Spent solvents": [
+    { name: "Veolia SARP — Limay",         use: "fractional re-distillation", offer: 380, distKm: 520, fit: 0.92, capacity: 320, rating: 4.7 },
+    { name: "Currenta — Leverkusen",       use: "in-cluster reuse",           offer: 420, distKm: 80,  fit: 0.96, capacity: 260, rating: 4.9 },
+    { name: "Indaver — Antwerp",           use: "energy recovery (last resort)", offer: 120, distKm: 410, fit: 0.55, capacity: 500, rating: 4.3 },
+  ],
+  "PP regrind": [
+    { name: "Supreme Industries — Jalgaon", use: "non-food crate compounding", offer: 78, distKm: 410, fit: 0.91, capacity: 240, rating: 4.6 },
+    { name: "Nilkamal — Vasai",             use: "pallet extrusion",           offer: 72, distKm: 360, fit: 0.88, capacity: 200, rating: 4.5 },
+    { name: "EcoBlend Compounders — Ahmedabad", use: "PCR blends, 30% load",   offer: 86, distKm: 180, fit: 0.93, capacity: 160, rating: 4.7 },
+  ],
+  "Brewery spent grain": [
+    { name: "ForFarmers — Lochem",        use: "dairy ration ingredient",  offer: 38, distKm: 95,  fit: 0.95, capacity: 800, rating: 4.8 },
+    { name: "Protix (insect protein)",    use: "BSF larvae substrate",     offer: 42, distKm: 140, fit: 0.89, capacity: 400, rating: 4.6 },
+    { name: "Local dairy cooperative",    use: "fresh feed (48h window)",  offer: 28, distKm: 22,  fit: 0.78, capacity: 300, rating: 4.3 },
+  ],
+};
+
+const fmt = (n, opts={}) =>
+  new Intl.NumberFormat("en-US", { maximumFractionDigits: 0, ...opts }).format(n);
+
+// ---------- App ----------
+function App() {
+  const [view, setView] = useState("dashboard");
+  const [stream, setStream] = useState(SAMPLE_STREAMS[0]);
+  const [matches, setMatches] = useState([]);
+  const [chosenBuyer, setChosenBuyer] = useState(null);
+  const [negotiation, setNegotiation] = useState(null);
+  const [contract, setContract] = useState(null);
+
+  useEffect(() => { lucide.createIcons(); });
+
+  const goto = (v) => { setView(v); window.scrollTo({ top: 0, behavior: "smooth" }); };
+
+  return (
+    <div className="min-h-full flex">
+      <Sidebar view={view} goto={goto} />
+      <main className="flex-1 min-w-0">
+        <TopBar view={view} />
+        <div className="p-6 max-w-7xl mx-auto">
+          {view === "dashboard" && (
+            <Dashboard goto={goto} setStream={setStream} />
+          )}
+          {view === "list" && (
+            <ListStream
+              stream={stream}
+              setStream={setStream}
+              onSubmit={(s) => { setStream(s); setMatches([]); goto("matches"); }}
+            />
+          )}
+          {view === "matches" && (
+            <Matches
+              stream={stream}
+              matches={matches}
+              setMatches={setMatches}
+              onPick={(b) => {
+                setChosenBuyer(b);
+                setNegotiation(null);
+                goto("negotiate");
+              }}
+            />
+          )}
+          {view === "negotiate" && (
+            <Negotiation
+              stream={stream}
+              buyer={chosenBuyer}
+              negotiation={negotiation}
+              setNegotiation={setNegotiation}
+              onAccept={(deal) => { setContract(deal); goto("contract"); }}
+            />
+          )}
+          {view === "contract" && (
+            <Contract stream={stream} buyer={chosenBuyer} deal={contract} goto={goto} />
+          )}
+        </div>
+      </main>
+    </div>
+  );
+}
+
+// ---------- Layout ----------
+function Sidebar({ view, goto }) {
+  const items = [
+    { key: "dashboard", label: "Marketplace",  icon: "layout-dashboard" },
+    { key: "list",      label: "List a stream", icon: "upload-cloud" },
+    { key: "matches",   label: "AI matches",    icon: "sparkles" },
+    { key: "negotiate", label: "Negotiation",   icon: "messages-square" },
+    { key: "contract",  label: "Contract",      icon: "file-signature" },
+  ];
+  return (
+    <aside className="w-60 shrink-0 bg-white border-r border-slate-200 hidden md:flex flex-col">
+      <div className="px-5 py-5 flex items-center gap-2">
+        <div className="w-9 h-9 rounded-xl bg-emerald-600 text-white grid place-items-center font-bold">W</div>
+        <div>
+          <div className="font-semibold leading-tight">Waste.ai</div>
+          <div className="text-[11px] text-slate-500 leading-tight">AI negotiator for industrial waste</div>
+        </div>
+      </div>
+      <nav className="px-3 py-2 space-y-1">
+        {items.map((it) => (
+          <button key={it.key} onClick={() => goto(it.key)}
+            className={`w-full flex items-center gap-3 px-3 py-2 rounded-lg text-sm transition ${
+              view === it.key
+                ? "bg-emerald-50 text-emerald-800 ring-1 ring-emerald-200"
+                : "text-slate-600 hover:bg-slate-50"
+            }`}>
+            <i data-lucide={it.icon} className="w-4 h-4"></i>
+            {it.label}
+          </button>
+        ))}
+      </nav>
+      <div className="mt-auto p-3">
+        <div className="rounded-xl bg-slate-900 text-white p-4 text-xs leading-relaxed">
+          <div className="flex items-center gap-2 font-semibold">
+            <i data-lucide="leaf" className="w-4 h-4 text-emerald-300"></i>
+            Live impact
+          </div>
+          <div className="mt-2">
+            <div className="text-emerald-300 text-2xl font-bold">14,820 t</div>
+            <div className="text-slate-400">CO₂e avoided this month</div>
+          </div>
+        </div>
+      </div>
+    </aside>
+  );
+}
+
+function TopBar({ view }) {
+  const titles = {
+    dashboard: "Marketplace",
+    list: "List a waste stream",
+    matches: "AI-matched buyers",
+    negotiate: "AI negotiation in progress",
+    contract: "Reuse contract",
+  };
+  return (
+    <header className="h-14 px-6 flex items-center justify-between border-b border-slate-200 bg-white sticky top-0 z-10">
+      <div className="font-medium text-slate-700">{titles[view]}</div>
+      <div className="flex items-center gap-3">
+        <span className="text-xs text-slate-500 hidden sm:inline">Riley · Jindal Steel & Power</span>
+        <div className="w-8 h-8 rounded-full bg-gradient-to-br from-emerald-500 to-emerald-700 text-white grid place-items-center text-xs font-semibold">RL</div>
+      </div>
+    </header>
+  );
+}
+
+// ---------- Dashboard ----------
+function Dashboard({ goto, setStream }) {
+  const stats = [
+    { k: "Tons diverted (YTD)",     v: "182,400 t", icon: "recycle",       tone: "emerald" },
+    { k: "CO₂e avoided (YTD)",      v: "146,300 t", icon: "leaf",          tone: "emerald" },
+    { k: "Active deals",            v: "37",         icon: "handshake",     tone: "slate" },
+    { k: "Avg. revenue uplift",     v: "+$28 / t",   icon: "trending-up",   tone: "amber" },
+  ];
+  return (
+    <div className="space-y-6 fade-in">
+      <section className="relative overflow-hidden rounded-3xl bg-slate-900 text-white p-8 grid-bg">
+        <div className="max-w-2xl">
+          <div className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-emerald-500/15 text-emerald-300 text-xs font-medium ring-1 ring-emerald-400/20">
+            <i data-lucide="circle-dot" className="w-3 h-3"></i> Live · 11 deals being negotiated right now
+          </div>
+          <h1 className="mt-4 text-3xl md:text-4xl font-semibold leading-tight">
+            Turn pollution into a marketplace.
+          </h1>
+          <p className="mt-3 text-slate-300">
+            Upload a waste stream. Our AI agent finds buyers, negotiates pricing,
+            calculates emissions saved, and drafts the reuse contract — end to end, in minutes.
+          </p>
+          <div className="mt-6 flex gap-3">
+            <button onClick={() => goto("list")} className="px-4 py-2.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-900 font-medium flex items-center gap-2">
+              <i data-lucide="upload-cloud" className="w-4 h-4"></i>
+              List a waste stream
+            </button>
+            <button onClick={() => goto("matches")} className="px-4 py-2.5 rounded-lg bg-white/10 hover:bg-white/15 ring-1 ring-white/20 text-white flex items-center gap-2">
+              <i data-lucide="search" className="w-4 h-4"></i>
+              Browse buyers
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <section className="grid grid-cols-2 md:grid-cols-4 gap-4">
+        {stats.map((s) => (
+          <div key={s.k} className="bg-white rounded-2xl p-5 ring-1 ring-slate-200">
+            <div className={`w-9 h-9 rounded-lg grid place-items-center bg-${s.tone}-50 text-${s.tone}-700`}>
+              <i data-lucide={s.icon} className="w-4 h-4"></i>
+            </div>
+            <div className="mt-3 text-2xl font-semibold text-slate-900">{s.v}</div>
+            <div className="text-xs text-slate-500 mt-0.5">{s.k}</div>
+          </div>
+        ))}
+      </section>
+
+      <section className="grid lg:grid-cols-3 gap-4">
+        <div className="lg:col-span-2 bg-white rounded-2xl ring-1 ring-slate-200 p-6">
+          <div className="flex items-center justify-between mb-4">
+            <h2 className="font-semibold text-slate-800">Recent waste streams</h2>
+            <button onClick={() => goto("list")} className="text-sm text-emerald-700 hover:underline flex items-center gap-1">
+              <i data-lucide="plus" className="w-4 h-4"></i> New listing
+            </button>
+          </div>
+          <div className="divide-y divide-slate-100">
+            {SAMPLE_STREAMS.map((s) => (
+              <button key={s.id} onClick={() => { setStream(s); goto("matches"); }}
+                className="w-full text-left flex items-center gap-4 py-3 hover:bg-slate-50 -mx-2 px-2 rounded-lg">
+                <CategoryBadge cat={s.category} />
+                <div className="flex-1 min-w-0">
+                  <div className="font-medium text-slate-800 truncate">{s.waste} · {s.grade}</div>
+                  <div className="text-xs text-slate-500">{s.company} · {s.location}</div>
+                </div>
+                <div className="text-right">
+                  <div className="text-sm font-semibold text-slate-800">{fmt(s.tons)} t / {s.frequency}</div>
+                  <div className="text-xs text-slate-500">disposal cost ${s.disposal}/t</div>
+                </div>
+                <i data-lucide="chevron-right" className="w-4 h-4 text-slate-400"></i>
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="bg-white rounded-2xl ring-1 ring-slate-200 p-6">
+          <h2 className="font-semibold text-slate-800 mb-3">How the AI negotiator works</h2>
+          <ol className="space-y-3 text-sm text-slate-600">
+            {[
+              ["Ingest", "Parse waste chemistry, volume, frequency, location."],
+              ["Match", "Search buyer network for chemistry + logistics fit."],
+              ["Negotiate", "Two-agent dialog converges on price, MOQ, terms."],
+              ["Quantify", "CO₂e avoided vs. landfill / incineration baseline."],
+              ["Contract", "Draft a reuse offtake agreement. You sign."],
+            ].map(([t, d], i) => (
+              <li key={t} className="flex gap-3">
+                <div className="w-6 h-6 rounded-full bg-emerald-100 text-emerald-700 grid place-items-center text-xs font-semibold shrink-0">{i+1}</div>
+                <div>
+                  <div className="font-medium text-slate-800">{t}</div>
+                  <div className="text-slate-500 text-xs">{d}</div>
+                </div>
+              </li>
+            ))}
+          </ol>
+        </div>
+      </section>
+    </div>
+  );
+}
+
+function CategoryBadge({ cat }) {
+  const map = {
+    heavy:    { c: "bg-slate-100 text-slate-700",     i: "factory" },
+    chemical: { c: "bg-violet-100 text-violet-700",   i: "flask-conical" },
+    plastics: { c: "bg-sky-100 text-sky-700",         i: "package-2" },
+    agri:     { c: "bg-amber-100 text-amber-800",     i: "wheat" },
+  }[cat] || { c: "bg-slate-100 text-slate-700", i: "circle" };
+  return (
+    <div className={`w-9 h-9 rounded-lg grid place-items-center ${map.c}`}>
+      <i data-lucide={map.i} className="w-4 h-4"></i>
+    </div>
+  );
+}
+
+// ---------- List a stream ----------
+function ListStream({ stream, setStream, onSubmit }) {
+  const [form, setForm] = useState(stream);
+  useEffect(() => { lucide.createIcons(); }, [form.category]);
+  const set = (k, v) => setForm((f) => ({ ...f, [k]: v }));
+
+  const wasteOptions = {
+    heavy:    ["Steel slag", "Fly ash", "Mill scale"],
+    chemical: ["Spent solvents", "Spent sulfuric acid"],
+    plastics: ["PP regrind", "HDPE flake"],
+    agri:     ["Brewery spent grain", "Whey permeate"],
+  }[form.category];
+
+  return (
+    <div className="space-y-4 fade-in max-w-3xl">
+      <div className="bg-white rounded-2xl ring-1 ring-slate-200 p-6">
+        <h2 className="text-lg font-semibold text-slate-800">Tell us about your waste stream</h2>
+        <p className="text-sm text-slate-500">The more specific, the better the AI agent can negotiate on your behalf.</p>
+
+        <div className="mt-6 grid grid-cols-2 gap-4">
+          <div className="col-span-2">
+            <Label>Category</Label>
+            <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
+              {WASTE_CATEGORIES.map((c) => (
+                <button key={c.key} onClick={() => { set("category", c.key); set("waste", { heavy:"Steel slag", chemical:"Spent solvents", plastics:"PP regrind", agri:"Brewery spent grain" }[c.key]); }}
+                  className={`text-left p-3 rounded-xl ring-1 transition ${
+                    form.category === c.key
+                      ? "ring-emerald-500 bg-emerald-50"
+                      : "ring-slate-200 bg-white hover:bg-slate-50"
+                  }`}>
+                  <div className="text-sm font-medium text-slate-800">{c.label}</div>
+                  <div className="text-xs text-slate-500 mt-0.5">{c.hint}</div>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <Field label="Company / facility">
+            <input value={form.company} onChange={(e) => set("company", e.target.value)} className={inp} />
+          </Field>
+          <Field label="Location">
+            <input value={form.location} onChange={(e) => set("location", e.target.value)} className={inp} />
+          </Field>
+
+          <Field label="Waste type">
+            <select value={form.waste} onChange={(e) => set("waste", e.target.value)} className={inp}>
+              {wasteOptions.map((w) => <option key={w}>{w}</option>)}
+            </select>
+          </Field>
+          <Field label="Grade / spec">
+            <input value={form.grade} onChange={(e) => set("grade", e.target.value)} className={inp} />
+          </Field>
+
+          <Field label="Volume (tons)">
+            <input type="number" value={form.tons} onChange={(e) => set("tons", +e.target.value)} className={inp} />
+          </Field>
+          <Field label="Frequency">
+            <select value={form.frequency} onChange={(e) => set("frequency", e.target.value)} className={inp}>
+              <option>weekly</option><option>monthly</option><option>quarterly</option><option>one-off</option>
+            </select>
+          </Field>
+
+          <Field label="Contaminants / notes" full>
+            <input value={form.contaminants} onChange={(e) => set("contaminants", e.target.value)} className={inp} />
+          </Field>
+
+          <Field label="Current disposal cost (per ton, USD)">
+            <input type="number" value={form.disposal} onChange={(e) => set("disposal", +e.target.value)} className={inp} />
+          </Field>
+          <Field label="Lab report (optional)">
+            <div className="border border-dashed border-slate-300 rounded-lg p-4 text-center text-sm text-slate-500">
+              <i data-lucide="paperclip" className="w-4 h-4 inline mr-1"></i> Drop XRF / GC-MS / proximate analysis
+            </div>
+          </Field>
+        </div>
+
+        <div className="mt-6 flex justify-end gap-2">
+          <button className="px-4 py-2 rounded-lg ring-1 ring-slate-200 text-slate-600 hover:bg-slate-50">Save draft</button>
+          <button onClick={() => onSubmit(form)} className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-medium flex items-center gap-2">
+            <i data-lucide="sparkles" className="w-4 h-4"></i>
+            Find buyers with AI
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+const inp = "w-full px-3 py-2 rounded-lg ring-1 ring-slate-200 bg-white focus:outline-none focus:ring-2 focus:ring-emerald-500 text-sm";
+function Label({ children }) { return <div className="text-xs font-medium text-slate-600 mb-1">{children}</div>; }
+function Field({ label, children, full }) {
+  return <div className={full ? "col-span-2" : ""}><Label>{label}</Label>{children}</div>;
+}
+
+// ---------- Matches ----------
+function Matches({ stream, matches, setMatches, onPick }) {
+  const [phase, setPhase] = useState(matches.length ? "done" : "ingesting");
+  const steps = [
+    { k: "ingesting", label: "Parsing waste profile",  ms: 700 },
+    { k: "searching", label: "Searching buyer network", ms: 900 },
+    { k: "scoring",   label: "Scoring chemistry + logistics fit", ms: 800 },
+    { k: "pricing",   label: "Estimating market price + emissions saved", ms: 900 },
+  ];
+
+  useEffect(() => {
+    if (phase === "done") return;
+    const idx = steps.findIndex((s) => s.k === phase);
+    const t = setTimeout(() => {
+      if (idx < steps.length - 1) setPhase(steps[idx + 1].k);
+      else {
+        const pool = (BUYER_POOL[stream.waste] || []).map((b) => ({
+          ...b,
+          score: Math.round((b.fit * 0.6 + (1 - Math.min(b.distKm, 2000) / 2000) * 0.25 + (b.rating / 5) * 0.15) * 100),
+          revenue: b.offer * stream.tons,
+          co2: (EMISSIONS_FACTOR[stream.waste]?.factor || 0.5) * stream.tons,
+        })).sort((a, b) => b.score - a.score);
+        setMatches(pool);
+        setPhase("done");
+      }
+    }, steps[idx].ms);
+    return () => clearTimeout(t);
+  }, [phase]);
+
+  useEffect(() => { lucide.createIcons(); });
+
+  if (phase !== "done") {
+    const idx = steps.findIndex((s) => s.k === phase);
+    return (
+      <div className="bg-white rounded-2xl ring-1 ring-slate-200 p-8 fade-in">
+        <div className="flex items-center gap-3">
+          <div className="w-10 h-10 rounded-xl bg-emerald-100 grid place-items-center text-emerald-700 pulse-dot">
+            <i data-lucide="sparkles" className="w-5 h-5"></i>
+          </div>
+          <div>
+            <div className="font-semibold text-slate-800">AI agent is working</div>
+            <div className="text-sm text-slate-500">{stream.waste} · {fmt(stream.tons)} t {stream.frequency} · {stream.location}</div>
+          </div>
+        </div>
+        <ol className="mt-6 space-y-3">
+          {steps.map((s, i) => {
+            const status = i < idx ? "done" : i === idx ? "running" : "todo";
+            return (
+              <li key={s.k} className="flex items-center gap-3">
+                <span className={`w-6 h-6 rounded-full grid place-items-center text-xs ${
+                  status === "done" ? "bg-emerald-600 text-white"
+                  : status === "running" ? "bg-emerald-100 text-emerald-700 pulse-dot"
+                  : "bg-slate-100 text-slate-400"
+                }`}>
+                  {status === "done" ? "✓" : i+1}
+                </span>
+                <span className={status === "todo" ? "text-slate-400" : "text-slate-700"}>{s.label}</span>
+                {status === "running" && <span className="text-xs text-emerald-600 ml-2 typing"></span>}
+              </li>
+            );
+          })}
+        </ol>
+      </div>
+    );
+  }
+
+  const ef = EMISSIONS_FACTOR[stream.waste] || { factor: 0.5, baseline: "landfill" };
+
+  return (
+    <div className="space-y-4 fade-in">
+      <div className="bg-white rounded-2xl ring-1 ring-slate-200 p-5 flex flex-wrap items-center gap-4">
+        <CategoryBadge cat={stream.category} />
+        <div className="flex-1 min-w-[240px]">
+          <div className="font-semibold text-slate-800">{stream.waste} · {stream.grade}</div>
+          <div className="text-xs text-slate-500">{stream.company} · {stream.location} · {fmt(stream.tons)} t {stream.frequency}</div>
+        </div>
+        <Stat label="Buyers found" value={matches.length} />
+        <Stat label="Top match" value={matches[0] ? matches[0].score + "%" : "—"} />
+        <Stat label="Best offer" value={matches[0] ? "$" + matches[0].offer + "/t" : "—"} />
+      </div>
+
+      <div className="grid lg:grid-cols-3 gap-4">
+        {matches.map((b) => (
+          <div key={b.name} className="bg-white rounded-2xl ring-1 ring-slate-200 p-5 flex flex-col">
+            <div className="flex items-center justify-between">
+              <div className="text-xs font-medium text-emerald-700 bg-emerald-50 ring-1 ring-emerald-200 px-2 py-0.5 rounded-full">
+                {b.score}% match
+              </div>
+              <div className="text-xs text-slate-500 flex items-center gap-1">
+                <i data-lucide="star" className="w-3 h-3 text-amber-500"></i>{b.rating}
+              </div>
+            </div>
+            <div className="mt-3 font-semibold text-slate-800">{b.name}</div>
+            <div className="text-xs text-slate-500">{b.use}</div>
+            <div className="mt-4 grid grid-cols-2 gap-3 text-sm">
+              <Mini label="Indicative offer" v={`$${b.offer}/t`} />
+              <Mini label="Distance" v={`${fmt(b.distKm)} km`} />
+              <Mini label="Capacity" v={`${fmt(b.capacity)} t/mo`} />
+              <Mini label="CO₂e avoided" v={`${fmt(b.co2)} t`} accent />
+            </div>
+            <div className="mt-3">
+              <div className="text-xs text-slate-500 mb-1">Fit score</div>
+              <div className="h-2 bg-slate-100 rounded-full overflow-hidden">
+                <div className="bar h-2 bg-emerald-500" style={{ width: `${b.score}%` }} />
+              </div>
+            </div>
+            <button onClick={() => onPick(b)} className="mt-4 px-3 py-2 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-sm flex items-center justify-center gap-2">
+              <i data-lucide="messages-square" className="w-4 h-4"></i>
+              Open AI negotiation
+            </button>
+          </div>
+        ))}
+      </div>
+
+      <div className="text-xs text-slate-500 px-1">
+        Emissions factor for <b>{stream.waste}</b>: {ef.factor} t CO₂e avoided per ton, vs. {ef.baseline}.
+      </div>
+    </div>
+  );
+}
+
+function Stat({ label, value }) {
+  return (
+    <div className="px-4 py-1 border-l border-slate-200">
+      <div className="text-xs text-slate-500">{label}</div>
+      <div className="font-semibold text-slate-800">{value}</div>
+    </div>
+  );
+}
+function Mini({ label, v, accent }) {
+  return (
+    <div>
+      <div className="text-[11px] uppercase tracking-wide text-slate-500">{label}</div>
+      <div className={`font-semibold ${accent ? "text-emerald-700" : "text-slate-800"}`}>{v}</div>
+    </div>
+  );
+}
+
+// ---------- Negotiation ----------
+function Negotiation({ stream, buyer, negotiation, setNegotiation, onAccept }) {
+  if (!buyer) {
+    return <Empty msg="Pick a buyer from the AI matches first." />;
+  }
+
+  const startPrice = buyer.offer;
+  const sellerFloor = Math.round(stream.disposal * 0.6 + buyer.offer * 0.6); // composite floor
+  const buyerCeiling = Math.round(buyer.offer * 1.25);
+  const fairPrice = Math.round((sellerFloor + buyerCeiling) / 2);
+  const co2 = (EMISSIONS_FACTOR[stream.waste]?.factor || 0.5) * stream.tons;
+
+  const initial = useMemo(() => buildTranscript({ stream, buyer, sellerFloor, buyerCeiling, fairPrice }), [buyer.name]);
+
+  const [messages, setMessages] = useState(negotiation?.messages || []);
+  const [done, setDone] = useState(negotiation?.done || false);
+  const [terms, setTerms] = useState(negotiation?.terms || null);
+  const scrollRef = useRef(null);
+
+  useEffect(() => { lucide.createIcons(); }, [messages.length]);
+
+  useEffect(() => {
+    if (negotiation) return;
+    let i = 0;
+    setMessages([]);
+    const tick = () => {
+      if (i >= initial.length) {
+        const finalTerms = {
+          price: fairPrice,
+          tons: stream.tons,
+          frequency: stream.frequency,
+          term: "12 months",
+          incoterm: "FCA seller's gate",
+          quality: stream.grade,
+          revenue: fairPrice * stream.tons,
+          co2,
+        };
+        setTerms(finalTerms);
+        setDone(true);
+        setNegotiation({ messages: initial, done: true, terms: finalTerms });
+        return;
+      }
+      setMessages((m) => [...m, initial[i]]);
+      i++;
+      setTimeout(tick, 750 + Math.random() * 700);
+    };
+    const t = setTimeout(tick, 400);
+    return () => clearTimeout(t);
+  }, [buyer.name]);
+
+  useEffect(() => {
+    scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: "smooth" });
+  }, [messages.length]);
+
+  return (
+    <div className="grid lg:grid-cols-3 gap-4 fade-in">
+      <div className="lg:col-span-2 bg-white rounded-2xl ring-1 ring-slate-200 flex flex-col" style={{ height: "70vh" }}>
+        <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
+          <div>
+            <div className="font-semibold text-slate-800">{stream.company} ⇄ {buyer.name}</div>
+            <div className="text-xs text-slate-500">Two AI agents are negotiating on your behalf · {stream.waste}</div>
+          </div>
+          <div className={`text-xs px-2 py-1 rounded-full ${done ? "bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200" : "bg-amber-50 text-amber-700 ring-1 ring-amber-200"}`}>
+            {done ? "Agreement reached" : "Negotiating…"}
+          </div>
+        </div>
+        <div ref={scrollRef} className="flex-1 overflow-y-auto px-5 py-4 space-y-3 scroll-thin">
+          {messages.map((m, i) => (
+            <Message key={i} m={m} />
+          ))}
+          {!done && messages.length > 0 && <TypingBubble side={messages[messages.length-1].side === "seller" ? "buyer" : "seller"} />}
+        </div>
+        <div className="px-5 py-3 border-t border-slate-100 flex items-center justify-between text-xs text-slate-500">
+          <div className="flex items-center gap-2"><i data-lucide="shield-check" className="w-4 h-4 text-emerald-600"></i> Negotiation policy: protect floor ${sellerFloor}/t · target ${fairPrice}/t · ceiling ${buyerCeiling}/t</div>
+          <button className="text-emerald-700 hover:underline">Edit policy</button>
+        </div>
+      </div>
+
+      <aside className="space-y-4">
+        <div className="bg-white rounded-2xl ring-1 ring-slate-200 p-5">
+          <div className="text-xs uppercase tracking-wide text-slate-500">Live deal terms</div>
+          <div className="mt-2 space-y-2 text-sm">
+            <Row k="Price"     v={terms ? `$${terms.price}/t` : `~$${fairPrice}/t`} />
+            <Row k="Volume"    v={`${fmt(stream.tons)} t / ${stream.frequency}`} />
+            <Row k="Term"      v={terms ? terms.term : "12 months"} />
+            <Row k="Incoterm"  v={terms ? terms.incoterm : "FCA seller's gate"} />
+            <Row k="Quality"   v={stream.grade} />
+          </div>
+          <hr className="my-3 border-slate-100" />
+          <Row k="Revenue / period" v={`$${fmt((terms?.price || fairPrice) * stream.tons)}`} bold />
+          <Row k="vs. disposal cost saved" v={`+$${fmt(stream.disposal * stream.tons)}`} />
+        </div>
+
+        <div className="bg-emerald-50 rounded-2xl ring-1 ring-emerald-200 p-5">
+          <div className="flex items-center gap-2 text-emerald-800 font-semibold">
+            <i data-lucide="leaf" className="w-4 h-4"></i> Climate impact
+          </div>
+          <div className="mt-2 text-3xl font-bold text-emerald-700">{fmt(co2)} t</div>
+          <div className="text-xs text-emerald-800/80">CO₂e avoided per cycle vs. {EMISSIONS_FACTOR[stream.waste]?.baseline || "baseline disposal"}.</div>
+          <div className="mt-3 text-[11px] text-emerald-900/70">≈ {fmt(co2 / 4.6)} cars off the road for a year.</div>
+        </div>
+
+        <button
+          disabled={!done}
+          onClick={() => onAccept(terms)}
+          className={`w-full px-4 py-3 rounded-xl font-medium flex items-center justify-center gap-2 ${
+            done
+              ? "bg-emerald-600 hover:bg-emerald-500 text-white"
+              : "bg-slate-200 text-slate-400 cursor-not-allowed"
+          }`}>
+          <i data-lucide="file-signature" className="w-4 h-4"></i>
+          {done ? "Accept & generate contract" : "Waiting for agreement…"}
+        </button>
+      </aside>
+    </div>
+  );
+}
+
+function Row({ k, v, bold }) {
+  return (
+    <div className="flex items-center justify-between text-sm">
+      <span className="text-slate-500">{k}</span>
+      <span className={bold ? "font-semibold text-slate-900" : "text-slate-800"}>{v}</span>
+    </div>
+  );
+}
+
+function Message({ m }) {
+  const isSeller = m.side === "seller";
+  return (
+    <div className={`flex ${isSeller ? "justify-start" : "justify-end"} fade-in`}>
+      <div className={`max-w-[80%] ${isSeller ? "" : "text-right"}`}>
+        <div className="text-[11px] text-slate-500 mb-1 flex items-center gap-1">
+          {isSeller ? (
+            <>
+              <span className="w-5 h-5 rounded-full bg-slate-900 text-white grid place-items-center text-[9px] font-bold">S</span>
+              Seller agent
+            </>
+          ) : (
+            <>
+              Buyer agent
+              <span className="w-5 h-5 rounded-full bg-emerald-600 text-white grid place-items-center text-[9px] font-bold">B</span>
+            </>
+          )}
+        </div>
+        <div className={`px-4 py-2.5 rounded-2xl text-sm leading-relaxed ${
+          isSeller
+            ? "bg-slate-100 text-slate-800 rounded-tl-sm"
+            : "bg-emerald-600 text-white rounded-tr-sm"
+        }`}>
+          {m.text}
+        </div>
+        {m.move && (
+          <div className={`mt-1 text-[11px] ${isSeller ? "" : "text-right"} text-slate-500`}>
+            <i data-lucide="git-commit" className="w-3 h-3 inline -mt-0.5 mr-1"></i>
+            {m.move}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function TypingBubble({ side }) {
+  const isSeller = side === "seller";
+  return (
+    <div className={`flex ${isSeller ? "justify-start" : "justify-end"}`}>
+      <div className={`px-4 py-3 rounded-2xl text-sm flex gap-1 ${isSeller ? "bg-slate-100" : "bg-emerald-600"}`}>
+        {[0,1,2].map(i => (
+          <span key={i} className={`w-1.5 h-1.5 rounded-full pulse-dot ${isSeller ? "bg-slate-500" : "bg-white"}`} style={{ animationDelay: `${i*200}ms` }} />
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function buildTranscript({ stream, buyer, sellerFloor, buyerCeiling, fairPrice }) {
+  const t = stream.tons;
+  const open = buyer.offer;
+  const counter = Math.round(buyer.offer * 1.18);
+  const mid = Math.round((counter + open) / 2);
+  const final = fairPrice;
+
+  return [
+    { side: "seller", text: `Hi — we have ${fmt(t)} t of ${stream.waste.toLowerCase()} (${stream.grade}) available ${stream.frequency} from ${stream.location}. Looking for an offtake partner.`, move: "open" },
+    { side: "buyer",  text: `Thanks. Based on current market and our quality requirements, we can offer $${open}/t, FCA your gate, on a 12-month term.`, move: `bid $${open}/t` },
+    { side: "seller", text: `Disposal alternative for us is around $${stream.disposal}/t out of pocket, so $${open}/t is workable as a floor — but at this volume and quality we'd expect closer to $${counter}/t.`, move: `counter $${counter}/t` },
+    { side: "buyer",  text: `$${counter} is above our procurement ceiling. We can stretch to $${mid}/t if you guarantee monthly minimum of ${fmt(Math.round(t*0.85))} t and a 1-business-day quality dispute window.`, move: `bid $${mid}/t + MOQ` },
+    { side: "seller", text: `MOQ acceptable. We need force-majeure carve-out for plant turnarounds and an ESG attestation co-signed for both sides' Scope 3 reporting.`, move: "non-price terms" },
+    { side: "buyer",  text: `Agreed on FM and ESG attestation. Can we close at $${final}/t with quarterly price reopener tied to the regional ${stream.category === "heavy" ? "GGBS index" : stream.category === "plastics" ? "PP price benchmark" : "spot market"}?`, move: `final $${final}/t + reopener` },
+    { side: "seller", text: `Yes — $${final}/t, 12-month term, quarterly reopener, ESG attestation, FM carve-out. Send the draft and we'll route it for signature.`, move: "accept" },
+    { side: "buyer",  text: `Deal. Generating reuse offtake agreement now.`, move: "draft contract" },
+  ];
+}
+
+// ---------- Contract ----------
+function Contract({ stream, buyer, deal, goto }) {
+  useEffect(() => { lucide.createIcons(); });
+  if (!deal || !buyer) return <Empty msg="No contract yet — finish a negotiation first." />;
+
+  const today = new Date().toLocaleDateString("en-US", { year: "numeric", month: "long", day: "numeric" });
+  return (
+    <div className="grid lg:grid-cols-3 gap-4 fade-in">
+      <div className="lg:col-span-2 bg-white rounded-2xl ring-1 ring-slate-200 p-8">
+        <div className="text-xs uppercase tracking-widest text-emerald-700 font-semibold">Reuse offtake agreement</div>
+        <h2 className="mt-2 text-2xl font-semibold text-slate-900">
+          {stream.company} &nbsp;⇄&nbsp; {buyer.name}
+        </h2>
+        <div className="text-sm text-slate-500">Drafted {today} · Waste.ai contract template v3.2 · Governing law: ICC, Paris</div>
+
+        <Section n="1" title="Material">
+          The Seller agrees to supply, and the Buyer agrees to receive, <b>{stream.waste}</b> meeting the
+          specification: <i>{stream.grade}</i>. Contaminant tolerance: <i>{stream.contaminants}</i>.
+        </Section>
+        <Section n="2" title="Volume & schedule">
+          <b>{fmt(deal.tons)} metric tons</b> per {stream.frequency.replace("ly","")} cycle, FCA at Seller's gate ({stream.location}),
+          with a minimum acceptance of 85% of nominated volume. Term: <b>{deal.term}</b>.
+        </Section>
+        <Section n="3" title="Price">
+          <b>${deal.price} / metric ton</b>, payable Net 30 from receipt-of-conforming-material. Quarterly price reopener
+          benchmarked to {stream.category === "heavy" ? "regional GGBS index" : stream.category === "plastics" ? "ICIS PP recyclate benchmark" : "regional spot market"}.
+        </Section>
+        <Section n="4" title="Quality & disputes">
+          Buyer may reject any consignment failing spec on submission of a CoA dispute within 1 business day of receipt.
+          Sampling per ASTM D75 / ISO 13909.
+        </Section>
+        <Section n="5" title="ESG & emissions attribution">
+          Parties acknowledge an estimated <b>{fmt(deal.co2)} t CO₂e</b> avoided per cycle versus the baseline of{" "}
+          <i>{EMISSIONS_FACTOR[stream.waste]?.baseline || "landfill"}</i>. Both parties may report this avoidance in their
+          Scope 3 voluntary disclosures, attributed 50/50, per GHG Protocol's "circularity guidance" appendix.
+        </Section>
+        <Section n="6" title="Force majeure & turnarounds">
+          Either party is excused from performance during scheduled plant turnarounds (with 30-day notice) and
+          for unforeseeable events as defined in ICC Force Majeure Clause 2020.
+        </Section>
+        <Section n="7" title="Termination">
+          Either party may terminate for cause on 60 days' notice for material breach uncured within 30 days.
+        </Section>
+
+        <div className="mt-8 grid grid-cols-2 gap-6 text-sm">
+          <SignBlock who="Seller" name={stream.company} />
+          <SignBlock who="Buyer"  name={buyer.name} />
+        </div>
+      </div>
+
+      <aside className="space-y-4">
+        <div className="bg-emerald-600 text-white rounded-2xl p-5">
+          <div className="text-emerald-100 text-xs uppercase tracking-wide">Deal value · per cycle</div>
+          <div className="text-3xl font-bold mt-1">${fmt(deal.revenue)}</div>
+          <div className="text-emerald-100 text-xs mt-1">+ ${fmt(stream.disposal * stream.tons)} avoided disposal cost</div>
+        </div>
+        <div className="bg-white rounded-2xl ring-1 ring-slate-200 p-5">
+          <div className="text-xs uppercase tracking-wide text-slate-500">Climate impact · per cycle</div>
+          <div className="text-3xl font-bold text-emerald-700 mt-1">{fmt(deal.co2)} t CO₂e</div>
+          <div className="text-xs text-slate-500">avoided vs. baseline disposal</div>
+          <div className="mt-3 text-xs text-slate-500">Annualized: {fmt(deal.co2 * (stream.frequency === "weekly" ? 52 : stream.frequency === "monthly" ? 12 : 4))} t CO₂e</div>
+        </div>
+        <div className="bg-white rounded-2xl ring-1 ring-slate-200 p-4 space-y-2">
+          <button className="w-full px-3 py-2 rounded-lg bg-slate-900 text-white font-medium flex items-center justify-center gap-2 hover:bg-slate-800">
+            <i data-lucide="send" className="w-4 h-4"></i> Send for e-signature
+          </button>
+          <button className="w-full px-3 py-2 rounded-lg ring-1 ring-slate-200 text-slate-700 flex items-center justify-center gap-2 hover:bg-slate-50">
+            <i data-lucide="download" className="w-4 h-4"></i> Export DOCX
+          </button>
+          <button onClick={() => goto("dashboard")} className="w-full px-3 py-2 rounded-lg ring-1 ring-slate-200 text-slate-700 flex items-center justify-center gap-2 hover:bg-slate-50">
+            <i data-lucide="layout-dashboard" className="w-4 h-4"></i> Back to marketplace
+          </button>
+        </div>
+      </aside>
+    </div>
+  );
+}
+
+function Section({ n, title, children }) {
+  return (
+    <div className="mt-6">
+      <div className="text-xs font-semibold text-emerald-700">§{n}</div>
+      <div className="font-semibold text-slate-800">{title}</div>
+      <p className="text-sm text-slate-700 mt-1 leading-relaxed">{children}</p>
+    </div>
+  );
+}
+function SignBlock({ who, name }) {
+  return (
+    <div>
+      <div className="text-xs uppercase tracking-wide text-slate-500">{who}</div>
+      <div className="font-medium text-slate-800">{name}</div>
+      <div className="mt-3 h-12 border-b border-slate-300"></div>
+      <div className="text-[11px] text-slate-500 mt-1">Authorized signature · date</div>
+    </div>
+  );
+}
+
+function Empty({ msg }) {
+  return (
+    <div className="bg-white rounded-2xl ring-1 ring-slate-200 p-12 text-center text-slate-500">
+      <i data-lucide="inbox" className="w-8 h-8 mx-auto mb-2 text-slate-300"></i>
+      {msg}
+    </div>
+  );
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(<App />);
+</script>
+</body>
+</html>
